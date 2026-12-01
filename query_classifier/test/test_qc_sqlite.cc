@@ -456,6 +456,52 @@ static std::vector<std::tuple<std::string, uint32_t, qc_query_op_t>> test_cases
         QUERY_TYPE_READ|QUERY_TYPE_MASTER_READ,
         QUERY_OP_SELECT
     },
+    // MXS-7895: Variables written with a scope or a dotted name.
+    {
+        "SELECT @@session.last_insert_id",
+        QUERY_TYPE_READ|QUERY_TYPE_MASTER_READ,
+        QUERY_OP_SELECT
+    },
+    {
+        "SELECT @@SESSION.identity",
+        QUERY_TYPE_READ|QUERY_TYPE_MASTER_READ,
+        QUERY_OP_SELECT
+    },
+    {
+        "SELECT @@local.last_gtid",
+        QUERY_TYPE_READ|QUERY_TYPE_MASTER_READ,
+        QUERY_OP_SELECT
+    },
+    {
+        "SELECT @@session.autocommit",
+        QUERY_TYPE_READ|QUERY_TYPE_SYSVAR_READ,
+        QUERY_OP_SELECT
+    },
+    {
+        "SELECT @@global.max_connections",
+        QUERY_TYPE_READ|QUERY_TYPE_SYSVAR_READ,
+        QUERY_OP_SELECT
+    },
+    {
+        "SELECT @@keycache1.key_buffer_size",
+        QUERY_TYPE_READ|QUERY_TYPE_SYSVAR_READ,
+        QUERY_OP_SELECT
+    },
+    {
+        "SELECT @a.b",
+        QUERY_TYPE_READ|QUERY_TYPE_USERVAR_READ,
+        QUERY_OP_SELECT
+    },
+    {
+        "SELECT @a.b.c",
+        QUERY_TYPE_READ|QUERY_TYPE_USERVAR_READ,
+        QUERY_OP_SELECT
+    },
+    {
+        "SELECT t.a FROM t",
+        QUERY_TYPE_READ,
+        QUERY_OP_SELECT
+    },
     {
         "SET autocommit=1,names UTF8MB4",
         QUERY_TYPE_SESSION_WRITE|QUERY_TYPE_GSYSVAR_WRITE|QUERY_TYPE_ENABLE_AUTOCOMMIT|QUERY_TYPE_COMMIT,

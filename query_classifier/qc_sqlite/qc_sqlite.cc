@@ -782,6 +782,15 @@ public:
                 type_mask |= type_check_dynamic_string(pExpr->pRight);
                 break;
 
+            case TK_DOT:
+                // @a.b or @@session.x, see get_dotted_variable().
+                pExpr = get_dotted_variable(pExpr);
+
+                if (!pExpr)
+                {
+                    break;
+                }
+                [[fallthrough]];
             case TK_VARIABLE:
                 mxb_assert(pExpr->u.zToken);
                 {
@@ -806,6 +815,49 @@ public:
         }
 
         return type_mask;
+    }
+
+    /**
+     * Check whether an expression is a variable written with a dotted name,
+     * such as @@session.last_insert_id, @@global.max_connections,
+     * @@keycache1.key_buffer_size or the user variable @a.b. The parser
+     * represents such a name as a TK_DOT whose left side is the TK_VARIABLE.
+     *
+     * @param pExpr  An expression.
+     *
+     * @return The TK_VARIABLE of the name, or NULL if @c pExpr is not a
+     *         dotted variable name.
+     */
+    static const Expr* get_dotted_variable(const Expr* pExpr)
+    {
+        const Expr* pVariable = nullptr;
+
+        if (pExpr->op == TK_DOT && pExpr->pLeft && pExpr->pLeft->op == TK_VARIABLE)
+        {
+            pVariable = pExpr->pLeft;
+        }
+
+        return pVariable;
+    }
+
+    /**
+     * Get the last component of a dotted variable name, e.g. "last_insert_id"
+     * of @@session.last_insert_id.
+     *
+     * @param pExpr  A dotted variable name, see get_dotted_variable().
+     *
+     * @return The last component, or NULL if it cannot be found.
+     */
+    static const char* get_dotted_variable_name(const Expr* pExpr)
+    {
+        const Expr* pName = pExpr->pRight;
+
+        while (pName && pName->op == TK_DOT)
+        {
+            pName = pName->pRight;
+        }
+
+        return (pName && pName->op == TK_ID) ? pName->u.zToken : nullptr;
     }
 
     static int string_to_truth(const char* s)
@@ -842,6 +894,73 @@ public:
                     && pExpr->x.pSelect->pWhere->op != TK_IN));
     }
 
+    /**
+     * Update the type mask for a reference to a variable.
+     *
+     * @param zToken      The variable token, "@@name" or "@name". For a dotted
+     *                    name such as @@session.last_insert_id, only the first
+     *                    part, e.g. "@@session".
+     * @param zName       For a dotted system variable name, its last component,
+     *                    e.g. "last_insert_id". NULL if the name is not dotted.
+     * @param prev_token  The token preceding the variable.
+     * @param pos         The position of the variable relative to @c prev_token.
+     */
+    void update_type_mask_from_variable(const char* zToken,
+                                        const char* zName,
+                                        int prev_token,
+                                        qc_token_position_t pos)
+    {
+        mxb_assert(zToken[0] == '@');
+
+        if (zToken[1] == '@')
+        {
+            // TODO: This should actually be "... && (m_operation == QUERY_OP_SET)"
+            // TODO: but there is no QUERY_OP_SET at the moment.
+            if ((prev_token == TK_EQ) && (pos == QC_TOKEN_LEFT)
+                && (m_operation != QUERY_OP_SELECT))
+            {
+                m_type_mask |= QUERY_TYPE_GSYSVAR_WRITE;
+            }
+            else
+            {
+                static const std::array<const char*, 3> master_vars =
+                {
+                    "identity",
+                    "last_gtid",
+                    "last_insert_id",
+                };
+
+                static const auto b = master_vars.begin();
+                static const auto e = master_vars.end();
+
+                auto zVar = zName ? zName : &zToken[2];
+                auto it = std::find_if(b, e, [zVar](const char* zMaster_var) {
+                        return strcasecmp(zVar, zMaster_var) == 0;
+                    });
+
+                if (it != e)
+                {
+                    m_type_mask |= QUERY_TYPE_MASTER_READ;
+                }
+                else
+                {
+                    m_type_mask |= QUERY_TYPE_SYSVAR_READ;
+                }
+            }
+        }
+        else
+        {
+            if ((prev_token == TK_EQ) && (pos == QC_TOKEN_LEFT))
+            {
+                m_type_mask |= QUERY_TYPE_USERVAR_WRITE;
+            }
+            else
+            {
+                m_type_mask |= QUERY_TYPE_USERVAR_READ;
+            }
+        }
+    }
+
     void update_field_infos(QcAliases* pAliases,
                             uint32_t context,
                             int prev_token,
@@ -864,7 +983,16 @@ public:
             break;
 
         case TK_DOT:    // select a.b ... select a.b.c
-            update_field_infos_from_expr(pAliases, context, pExpr, pExclude);
+            if (const Expr* pVariable = get_dotted_variable(pExpr))
+            {
+                // select @@session.a ... select @a.b
+                const char* zName = get_dotted_variable_name(pExpr);
+                update_type_mask_from_variable(pVariable->u.zToken, zName, prev_token, pos);
+            }
+            else
+            {
+                update_field_infos_from_expr(pAliases, context, pExpr, pExclude);
+            }
             break;
 
         case TK_ID:     // select a
@@ -883,53 +1011,7 @@ public:
             {
                 if (zToken[0] == '@')
                 {
-                    if (zToken[1] == '@')
-                    {
-                        // TODO: This should actually be "... && (m_operation == QUERY_OP_SET)"
-                        // TODO: but there is no QUERY_OP_SET at the moment.
-                        if ((prev_token == TK_EQ) && (pos == QC_TOKEN_LEFT)
-                            && (m_operation != QUERY_OP_SELECT))
-                        {
-                            m_type_mask |= QUERY_TYPE_GSYSVAR_WRITE;
-                        }
-                        else
-                        {
-                            static const std::array<const char*, 3> master_vars =
-                            {
-                                "identity",
-                                "last_gtid",
-                                "last_insert_id",
-                            };
-
-                            static const auto b = master_vars.begin();
-                            static const auto e = master_vars.end();
-
-                            auto zVar = &zToken[2];
-                            auto it = std::find_if(b, e, [zVar](const char* zMaster_var) {
-                                    return strcasecmp(zVar, zMaster_var) == 0;
-                                });
-
-                            if (it != e)
-                            {
-                                m_type_mask |= QUERY_TYPE_MASTER_READ;
-                            }
-                            else
-                            {
-                                m_type_mask |= QUERY_TYPE_SYSVAR_READ;
-                            }
-                        }
-                    }
-                    else
-                    {
-                        if ((prev_token == TK_EQ) && (pos == QC_TOKEN_LEFT))
-                        {
-                            m_type_mask |= QUERY_TYPE_USERVAR_WRITE;
-                        }
-                        else
-                        {
-                            m_type_mask |= QUERY_TYPE_USERVAR_READ;
-                        }
-                    }
+                    update_type_mask_from_variable(zToken, nullptr, prev_token, pos);
                 }
                 else
                 {
@@ -2945,7 +3027,8 @@ public:
             break;
 
         default:
-            m_status = QC_QUERY_PARTIALLY_PARSED;
+            // PREPARE stmt FROM @a.b
+            m_status = get_dotted_variable(pStmt) ? QC_QUERY_PARSED : QC_QUERY_PARTIALLY_PARSED;
             break;
         }
 
